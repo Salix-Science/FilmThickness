@@ -1,3 +1,4 @@
 __pycache__/
 *.pyc
 ~$*.xlsx
+OxideThickness_session_log.csv
