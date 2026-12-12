@@ -5,13 +5,14 @@ Willow Valeria Pichardo 2026
 
 Stack convention (top to bottom in UI):
   Row 0 … Row N-2 : film layers  (have thickness)
-  Row N-1          : substrate    (semi-infinite, thickness greyed out)
+  Row N-1          : substrate    (virtually-infinite, thickness greyed out)
 """
 
 import math
 import cmath
 import os
 import csv
+import re
 from datetime import datetime
 import numpy as np
 from scipy import optimize
@@ -26,12 +27,12 @@ import pandas as pd
 
 print("OxideThickness Calculator — Willow Valeria Pichardo 2026")
 
-# Auto-save log path — same folder as this script
+# Auto-save log path
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "OxideThickness_session_log.csv")
 LOG_FIELDNAMES = ["timestamp", "sample", "ref", "stack", "scale", "offset", "rmse", "results"]
 
-# Excel template — always lives in the same folder as this script
+# Excel template — always in the same folder as script
 TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "Sample Template.xlsx")
 
@@ -171,6 +172,198 @@ DEFAULT_BOUNDS = {
     "Si":   (0.0,    0.0),    # substrate — never fitted
     "ITO":  (50.0,   3000.0),
 }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  IMPORTED n,k MATERIALS
+#  Import via the "Import n,k" button. Each import is saved as a normalized
+#  CSV (wavelength_nm, n, k) in ./materials/ and reloaded on every startup.
+# ─────────────────────────────────────────────────────────────────────────────
+
+NK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "materials")
+
+BUILTIN_MATERIALS = set(MATERIALS.keys())
+
+# Valid wavelength span (nm) of every tabulated material. (None, None) = analytic.
+MATERIAL_RANGES = {
+    "SiO2": (None, None),
+    "Si":   (400.0, 790.0),
+    "Ti":   (397.0, 704.0),
+    "Ag":   (400.0, 700.0),
+    "ITO":  (400.0, 700.0),
+}
+
+
+def parse_nk_file(path):
+    """
+    Parse tabulated optical constants. Returns (wl_nm, n, k, k_flipped).
+
+    Accepts:
+      - 3 columns: wavelength, n, k
+      - 2 columns: wavelength, n           (k = 0)
+      - refractiveindex.info export: a 'wl,n' block then a 'wl,k' block
+    Delimiters: comma, tab, semicolon, or whitespace. Text lines are headers.
+    Wavelength units auto-detected: max < 50 → µm (converted), else nm.
+    """
+    blocks, current = [], None
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            toks = [t for t in re.split(r"[,\t; ]+", line) if t]
+            try:
+                vals = [float(t) for t in toks]
+            except ValueError:                       # header → new block
+                current = {"header": [t.lower() for t in toks], "rows": []}
+                blocks.append(current)
+                continue
+            if current is None:
+                current = {"header": [], "rows": []}
+                blocks.append(current)
+            current["rows"].append(vals)
+
+    blocks = [b for b in blocks if b["rows"]]
+    if not blocks:
+        raise ValueError("No numeric data found in file.")
+
+    def to_array(b):
+        width = min(len(r) for r in b["rows"])
+        return np.array([r[:width] for r in b["rows"]], dtype=float)
+
+    if len(blocks) == 1:
+        a = to_array(blocks[0])
+        if a.shape[1] >= 3:
+            wl, n, k = a[:, 0], a[:, 1], a[:, 2]
+        elif a.shape[1] == 2:
+            wl, n, k = a[:, 0], a[:, 1], np.zeros(len(a))
+        else:
+            raise ValueError("Need at least wavelength and n columns.")
+    else:
+        n_blk = k_blk = None
+        for b in blocks:
+            hdr = " ".join(b["header"])
+            if k_blk is None and re.search(r"\bk\b", hdr):
+                k_blk = to_array(b)
+            elif n_blk is None and re.search(r"\bn\b", hdr):
+                n_blk = to_array(b)
+        if n_blk is None:
+            n_blk = to_array(blocks[0])
+        if k_blk is None:
+            k_blk = to_array(blocks[1])
+        if n_blk.shape[1] < 2 or k_blk.shape[1] < 2:
+            raise ValueError("Each n / k block needs wavelength and value columns.")
+        wl, n = n_blk[:, 0], n_blk[:, 1]
+        kw = k_blk[:, 0]
+        # Keep only the span where BOTH n and k exist — no extrapolation
+        keep = (wl >= kw.min()) & (wl <= kw.max())
+        wl, n = wl[keep], n[keep]
+        order_k = np.argsort(kw)
+        k = np.interp(wl, kw[order_k], k_blk[order_k, 1])
+
+    wl, idx = np.unique(wl, return_index=True)       # sorts + dedupes
+    n, k = n[idx], k[idx]
+    if len(wl) < 2:
+        raise ValueError("Fewer than 2 usable points after parsing.")
+    if not (np.all(np.isfinite(n)) and np.all(np.isfinite(k))):
+        raise ValueError("File contains non-finite n or k values.")
+
+    if wl.max() < 50:                                # µm → nm
+        wl = wl * 1000.0
+
+    k_flipped = bool(np.any(k < 0))
+    k = np.abs(k)                                    # enforce N = n + ik
+    return wl, n, k, k_flipped
+
+
+def make_nk_func(wl_nm, n, k, name):
+    """Interpolating optical-constant function, same signature as n_Si etc."""
+    wl_nm, n, k = (np.asarray(a, dtype=float) for a in (wl_nm, n, k))
+    def n_func(wavelength_nm):
+        return complex(np.interp(wavelength_nm, wl_nm, n),
+                       np.interp(wavelength_nm, wl_nm, k))
+    n_func.__name__ = f"n_{name}"
+    return n_func
+
+
+def register_material(name, n_func, wl_range,
+                      default_d=100.0, bounds=(1.0, 3000.0)):
+    MATERIALS[name] = n_func
+    if name not in MATERIAL_NAMES:
+        MATERIAL_NAMES.append(name)
+    MATERIAL_RANGES[name] = wl_range
+    DEFAULT_THICKNESS.setdefault(name, default_d)
+    DEFAULT_BOUNDS.setdefault(name, bounds)
+
+
+# name -> (wl_nm, n, k) for every imported (non-built-in) material
+IMPORTED_NK = {}
+
+
+def nk_path(name):
+    return os.path.join(NK_DIR, f"{name}.csv")
+
+
+def material_name_taken(name):
+    """
+    True if `name` collides with any existing material or saved file.
+    Case-insensitive: Windows treats 'TiN.csv' and 'tin.csv' as the same file,
+    and two dropdown entries differing only in case is asking for a mistake.
+    """
+    low = name.lower()
+    if any(m.lower() == low for m in MATERIALS):
+        return True
+    if os.path.isdir(NK_DIR):
+        return any(os.path.splitext(f)[0].lower() == low
+                   for f in os.listdir(NK_DIR) if f.lower().endswith(".csv"))
+    return False
+
+
+def unregister_material(name):
+    """Remove an imported material from every lookup table. Built-ins refused."""
+    if name in BUILTIN_MATERIALS:
+        raise ValueError(f"'{name}' is built in and can't be removed.")
+    MATERIALS.pop(name, None)
+    if name in MATERIAL_NAMES:
+        MATERIAL_NAMES.remove(name)
+    MATERIAL_RANGES.pop(name, None)
+    DEFAULT_THICKNESS.pop(name, None)
+    DEFAULT_BOUNDS.pop(name, None)
+    IMPORTED_NK.pop(name, None)
+
+
+def save_nk_file(name, wl, n, k):
+    os.makedirs(NK_DIR, exist_ok=True)
+    path = nk_path(name)
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["wavelength_nm", "n", "k"])
+        for row in zip(wl, n, k):
+            w.writerow([f"{row[0]:.4f}", f"{row[1]:.6f}", f"{row[2]:.6f}"])
+    return path
+
+
+def load_materials_dir():
+    """Load every saved material in NK_DIR. Returns list of names loaded."""
+    loaded = []
+    if not os.path.isdir(NK_DIR):
+        return loaded
+    for fname in sorted(os.listdir(NK_DIR)):
+        if not fname.lower().endswith(".csv"):
+            continue
+        name = os.path.splitext(fname)[0]
+        if name in BUILTIN_MATERIALS:
+            print(f"Skipped {fname}: name collides with built-in material.")
+            continue
+        try:
+            wl, n, k, _ = parse_nk_file(os.path.join(NK_DIR, fname))
+            register_material(name, make_nk_func(wl, n, k, name),
+                              (float(wl[0]), float(wl[-1])))
+            IMPORTED_NK[name] = (wl, n, k)
+            loaded.append(name)
+        except Exception as e:
+            print(f"Skipped material file {fname}: {e}")
+    return loaded
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -692,6 +885,10 @@ class App:
         self.layer_rows = []
         self._last_fit_inputs = None   # populated after a successful fit; used by Bootstrap Stability
 
+        loaded = load_materials_dir()
+        if loaded:
+            print(f"Loaded imported materials: {', '.join(loaded)}")
+
         self._build_ui()
         self._rebuild_layer_rows()   # draw default stack
 
@@ -713,6 +910,8 @@ class App:
                   command=self._open_library).pack(pady=2)
         tk.Button(btn_frame, text="🔬 Acquire", width=10,
                   command=self._open_acquire).pack(pady=2)
+        tk.Button(btn_frame, text="🧪 Materials", width=10,
+                  command=self._open_materials).pack(pady=2)
 
         # Number-of-layers spinbox
         tk.Label(left, text="Number of layers:").grid(row=2, column=0, sticky="w", pady=(10, 0))
@@ -1002,6 +1201,181 @@ class App:
             if default is not None:
                 row["thickness"].set(str(default))
 
+    # ── Optical constant import ──────────────────────────────────────────────
+
+    def _open_materials(self):
+        """Manager window: list imported materials, import new, preview, delete."""
+        if getattr(self, "_mat_win", None) and self._mat_win.winfo_exists():
+            self._mat_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Imported materials")
+        win.resizable(False, False)
+        self._mat_win = win
+
+        tk.Label(win, text=f"Stored in: {NK_DIR}", fg="gray",
+                 anchor="w").pack(fill="x", padx=8, pady=(8, 2))
+
+        lb_frame = tk.Frame(win)
+        lb_frame.pack(fill="both", padx=8)
+        self._mat_list = tk.Listbox(lb_frame, width=48, height=10,
+                                    font=("Consolas", 9), activestyle="none")
+        sb = tk.Scrollbar(lb_frame, command=self._mat_list.yview)
+        self._mat_list.config(yscrollcommand=sb.set)
+        self._mat_list.pack(side="left", fill="both")
+        sb.pack(side="right", fill="y")
+        self._mat_list.bind("<Double-Button-1>", lambda e: self._preview_selected_nk())
+        self._mat_list.bind("<Delete>", lambda e: self._delete_selected_nk())
+
+        btns = tk.Frame(win)
+        btns.pack(pady=8)
+        tk.Button(btns, text="Import…", width=10,
+                  command=self._import_nk).pack(side="left", padx=3)
+        tk.Button(btns, text="Preview", width=10,
+                  command=self._preview_selected_nk).pack(side="left", padx=3)
+        tk.Button(btns, text="Delete", width=10, fg="firebrick",
+                  command=self._delete_selected_nk).pack(side="left", padx=3)
+        tk.Button(btns, text="Open folder", width=10,
+                  command=self._open_nk_folder).pack(side="left", padx=3)
+
+        self._refresh_mat_list()
+
+    def _refresh_mat_list(self):
+        if not (getattr(self, "_mat_win", None) and self._mat_win.winfo_exists()):
+            return
+        self._mat_list.delete(0, tk.END)
+        self._mat_list_names = sorted(IMPORTED_NK, key=str.lower)
+        for name in self._mat_list_names:
+            wl, n, k = IMPORTED_NK[name]
+            self._mat_list.insert(
+                tk.END, f"{name:<20} {wl[0]:>5.0f}–{wl[-1]:<5.0f} nm  {len(wl):>4} pts")
+        if not self._mat_list_names:
+            self._mat_list.insert(tk.END, "(none imported yet)")
+
+    def _selected_nk(self):
+        sel = self._mat_list.curselection()
+        names = getattr(self, "_mat_list_names", [])
+        if not sel or sel[0] >= len(names):
+            return None
+        return names[sel[0]]
+
+    def _preview_selected_nk(self):
+        name = self._selected_nk()
+        if name:
+            self._plot_nk(name, *IMPORTED_NK[name])
+
+    def _delete_selected_nk(self):
+        name = self._selected_nk()
+        if not name:
+            return
+        in_use = [i for i, r in enumerate(self.layer_rows)
+                  if r["material"].get() == name]
+        if in_use:
+            messagebox.showerror(
+                "Material in use",
+                f"'{name}' is in the current stack (layer "
+                f"{', '.join(map(str, in_use))}). Change those layers first.",
+                parent=self._mat_win)
+            return
+        if not messagebox.askyesno(
+                "Delete material",
+                f"Delete '{name}'?\n\nThis removes {nk_path(name)} from disk.",
+                parent=self._mat_win):
+            return
+        try:
+            if os.path.exists(nk_path(name)):
+                os.remove(nk_path(name))
+        except Exception as e:
+            messagebox.showerror("Delete failed", str(e), parent=self._mat_win)
+            return
+        unregister_material(name)
+        self._rebuild_layer_rows()
+        self._refresh_mat_list()
+        self.status_var.set(f"Deleted material {name}.")
+
+    def _open_nk_folder(self):
+        os.makedirs(NK_DIR, exist_ok=True)
+        try:
+            os.startfile(NK_DIR)            # Windows
+        except AttributeError:
+            messagebox.showinfo("Materials folder", NK_DIR, parent=self._mat_win)
+
+    def _import_nk(self):
+        parent = getattr(self, "_mat_win", None) or self.root
+        path = filedialog.askopenfilename(
+            parent=parent,
+            title="Import n,k data",
+            filetypes=[("Data files", "*.csv *.txt *.tsv *.dat"),
+                       ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            wl, n, k, k_flipped = parse_nk_file(path)
+        except Exception as e:
+            messagebox.showerror("Import failed", str(e), parent=parent)
+            return
+
+        summary = (f"{len(wl)} points, {wl[0]:.0f}–{wl[-1]:.0f} nm\n"
+                   f"n: {n.min():.3f}–{n.max():.3f}   k: {k.min():.3f}–{k.max():.3f}")
+        suggestion = re.sub(r"[^\w.\-]", "_",
+                            os.path.splitext(os.path.basename(path))[0])
+        problem = ""
+        while True:
+            name = simpledialog.askstring(
+                "Material name",
+                (problem + "\n\n" if problem else "") + summary
+                + "\n\nName for the dropdown:",
+                initialvalue=suggestion, parent=parent)
+            if name is None:
+                return                                   # cancelled
+            name = re.sub(r"[^\w.\-]", "_", name.strip())
+            if not name:
+                problem = "Name can't be empty."
+            elif material_name_taken(name):
+                problem = (f"'{name}' is already taken (names are "
+                           "case-insensitive). Delete the old one first or "
+                           "pick another name.")
+                suggestion = name + "_2"
+            else:
+                break
+
+        register_material(name, make_nk_func(wl, n, k, name),
+                          (float(wl[0]), float(wl[-1])))
+        IMPORTED_NK[name] = (wl, n, k)
+        try:
+            saved = save_nk_file(name, wl, n, k)
+        except Exception as e:
+            saved = None
+            messagebox.showwarning(
+                "Not saved",
+                f"{name} is loaded for this session but could not be "
+                f"written to {NK_DIR}:\n{e}", parent=parent)
+        self._rebuild_layer_rows()          # refresh every dropdown
+        self._refresh_mat_list()
+        self._plot_nk(name, wl, n, k)
+
+        msg = f"Imported {name} ({wl[0]:.0f}–{wl[-1]:.0f} nm)"
+        if saved:
+            msg += f" → {saved}"
+        if k_flipped:
+            messagebox.showwarning(
+                "k sign flipped",
+                "Negative k values found — flipped to the N = n + ik "
+                "convention this TMM uses.", parent=parent)
+            msg += " [k sign flipped]"
+        self.status_var.set(msg)
+
+    def _plot_nk(self, name, wl, n, k):
+        """Sanity-check plot. Look at it before you trust the import."""
+        self.ax.clear()
+        self.ax.plot(wl, n, color="steelblue", lw=1.5, marker=".", ms=3, label="n")
+        self.ax.plot(wl, k, color="tomato",    lw=1.5, marker=".", ms=3, label="k")
+        self.ax.set_xlabel("Wavelength (nm)")
+        self.ax.set_ylabel("Optical constant")
+        self.ax.set_title(f"Imported: {name}")
+        self.ax.legend()
+        self.canvas.draw()
+
     # ── File loading ─────────────────────────────────────────────────────────
 
     def load_reference(self):
@@ -1187,6 +1561,24 @@ class App:
                 f"({overlap_min:.0f}–{overlap_max:.0f} nm). Widen it.")
             return
         clipped = (eff_lo > fit_lo + 0.5) or (eff_hi < fit_hi - 0.5)
+
+        # Refuse to silently extrapolate optical constants. np.interp holds
+        # n,k flat at the table edge — fabricated physics. Si is always
+        # checked because R_Si normalizes the reference regardless of stack.
+        used = {r["material"].get() for r in self.layer_rows} | {"Si"}
+        out_of_range = []
+        for m in sorted(used):
+            lo_m, hi_m = MATERIAL_RANGES.get(m, (None, None))
+            if lo_m is not None and (eff_lo < lo_m - 1 or eff_hi > hi_m + 1):
+                out_of_range.append(f"  {m}: data covers {lo_m:.0f}–{hi_m:.0f} nm")
+        if out_of_range and not messagebox.askyesno(
+                "Optical constants out of range",
+                f"Fit window {eff_lo:.0f}–{eff_hi:.0f} nm exceeds tabulated data:\n"
+                + "\n".join(out_of_range)
+                + "\n\nOutside the table, n and k are held flat at the edge "
+                  "value. Fit anyway?"):
+            self.status_var.set("Fit cancelled — optical constants out of range.")
+            return
 
         # Restrict the reference grid (which the fit runs on) to the window
         fit_mask   = (self.ref_wl >= eff_lo) & (self.ref_wl <= eff_hi)
@@ -2150,6 +2542,8 @@ class App:
             filled = int(np.sum(~np.isnan(st["cn_per_ms"])))
             lines.append(f"{name} ({filled} pts): {segs}")
         self._acq_stitch_var.set("\n".join(lines))
+
+    def _build_layers_string(self):
         """Build a 'Bottom/Middle/Top' string describing the current film
         stack, for the template's Layers box.
 
